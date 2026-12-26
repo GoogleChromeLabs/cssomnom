@@ -26,6 +26,8 @@ import { PropertyRegistry, type PropertyDefinition, matchesSyntax } from '../Pro
 import { parseMathFunction, simplify } from '../math-parser.ts';
 import { CSS_WIDE_KEYWORDS } from '../utils.ts';
 
+const MAX_VAR_SUBSTITUTION_DEPTH = 256;
+
 const STANDARD_ENV_VARS: Record<string, string> = {
   'safe-area-inset-top': '0px',
   'safe-area-inset-right': '0px',
@@ -97,6 +99,9 @@ export function substituteVariables(
   envMap?: Record<string, string>,
   preserveWhitespace: boolean = false
 ): string | null {
+  if (resolvingStack.size >= MAX_VAR_SUBSTITUTION_DEPTH) {
+    return null;
+  }
   if (
     !valueText ||
     (!valueText.includes('var(') &&
@@ -110,6 +115,7 @@ export function substituteVariables(
   }
 
   let hasAttrTaint = false;
+  let envDepth = 0;
   const tokens = tokenize(valueText);
   const componentValues = parseComponentValues(tokens);
   const resolveNodes = (nodes: ComponentValue[], inVarContext = false): ComponentValue[] | null => {
@@ -146,8 +152,15 @@ export function substituteVariables(
 
           const envVal = envMap?.[fullKey] ?? (envName in STANDARD_ENV_VARS ? STANDARD_ENV_VARS[envName] : undefined);
           if (envVal !== undefined) {
-            const parsedEnv = parseComponentValues(tokenize(envVal));
-            const resolvedEnv = resolveNodes(parsedEnv, inVarContext);
+            if (envDepth >= MAX_VAR_SUBSTITUTION_DEPTH) return null;
+            envDepth++;
+            let resolvedEnv: ComponentValue[] | null;
+            try {
+              const parsedEnv = parseComponentValues(tokenize(envVal));
+              resolvedEnv = resolveNodes(parsedEnv, inVarContext);
+            } finally {
+              envDepth--;
+            }
             if (resolvedEnv !== null) {
               pushTokens(resolvedEnv);
               continue;
