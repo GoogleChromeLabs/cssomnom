@@ -124,6 +124,9 @@ function splitLeadingDeclarations(blockContents: Rule[]): { declarations: Declar
   return { declarations, nestedRules };
 }
 
+// Blocks and functions nested deeper than this are dropped, so that untrusted input can't exhaust the stack.
+const MAX_NESTING_DEPTH = 256;
+
 const KEYFRAMES_DISALLOWED_NAMES = /* @__PURE__ */ new Set('none,initial,inherit,unset,revert,default'.split(','));
 
 export function isValidDashedIdent(name: string): boolean {
@@ -153,6 +156,7 @@ export function isCustomPropertyDeclaration(prelude: ComponentValue[]): boolean 
 export class Parser {
   private tokens: TokenStream;
   public errors: ParseError[] = [];
+  private nestingDepth = 0;
   private declaredNamespaces = new Set<string>();
 
   private static readonly AT_RULE_HANDLERS: Record<string, (parser: Parser, rule: ASTAtRule, block?: SimpleBlock, nested?: boolean) => Rule | null> = {
@@ -1395,13 +1399,50 @@ export class Parser {
   // css-syntax-3 #consume-component-value
   public consumeComponentValue(): ComponentValue {
     const token = this.consumeToken();
-    if (token.type === '{' || token.type === '[' || token.type === '(') {
-      return this.consumeBlock(token);
+    if (token.type !== '{' && token.type !== '[' && token.type !== '(' && token.type !== 'function') {
+      return token;
     }
-    if (token.type === 'function') {
-      return this.consumeFunction(token);
+    if (this.nestingDepth >= MAX_NESTING_DEPTH) {
+      return this.skipNestedValue(token);
     }
-    return token;
+    this.nestingDepth++;
+    try {
+      return token.type === 'function' ? this.consumeFunction(token) : this.consumeBlock(token);
+    } finally {
+      this.nestingDepth--;
+    }
+  }
+
+  // Consumes a block or function past MAX_NESTING_DEPTH without recursing, and drops its contents.
+  private skipNestedValue(startToken: Token): SimpleBlock | CSSFunction {
+    this.reportError('Maximum nesting depth exceeded', startToken);
+    const closerOf = (token: Token) => token.type === 'function' ? ')' : getMirrorToken(token.type);
+    const closers = [closerOf(startToken)];
+    let endIndex: number | undefined;
+    while (closers.length > 0) {
+      const next = this.nextToken;
+      if (next.type === 'EOF') {
+        endIndex = next.startIndex;
+        break;
+      }
+      this.discardToken();
+      if (next.type === closers[closers.length - 1]) {
+        closers.pop();
+        endIndex = next.endIndex ?? next.startIndex;
+      } else if (next.type === '{' || next.type === '[' || next.type === '(' || next.type === 'function') {
+        closers.push(closerOf(next));
+      }
+    }
+    if (startToken.type === 'function') {
+      return { type: 'function', name: startToken.value, value: [] };
+    }
+    return {
+      type: 'simple-block',
+      associatedToken: startToken,
+      value: [],
+      endIndex,
+      isClosed: closers.length === 0,
+    };
   }
 
   public ensureEOF(): void {
